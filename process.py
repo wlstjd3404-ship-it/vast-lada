@@ -50,10 +50,19 @@ def prepare_directories(clean=False):
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
-def download_drive_folder(url):
+def download_drive_folder(url, clean=False):
     print(f"공유 폴더: {url}")
 
-    # 입력 파일은 실행할 때마다 다시 받아 변경된 파일을 반영한다.
+    references = list(DOWNLOAD_DIR.rglob("References.txt"))
+    if not clean and references and any(DOWNLOAD_DIR.glob("target_*.mp4")):
+        print(f"✔ 기존 다운로드 폴더 재사용 (다운로드 건너뜀): {DOWNLOAD_DIR}")
+        references_file = references[0]
+        input_dir = references_file.parent
+        print(f"입력 폴더: {input_dir}")
+        print(f"References.txt: {references_file}")
+        return input_dir, references_file
+
+    # clean이거나 기존 파일이 없을 때 다운로드 실행
     shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -154,7 +163,49 @@ def parse_references(references_file):
 
     return meta, sections, gap_files, merge_order
 
-def get_video_info(path):
+def get_video_info(path, fast=True):
+    """영상 파일의 프레임 수 및 스트림 정보 반환 (fast=True 시 메타데이터 즉시 반환)"""
+    if fast:
+        command = [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=nb_frames,r_frame_rate,avg_frame_rate,duration",
+            "-of", "json",
+            str(path),
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(result.stdout)
+            streams = data.get("streams", [])
+            if streams:
+                stream = streams[0]
+                frame_value = stream.get("nb_frames")
+                if frame_value and frame_value != "N/A" and str(frame_value).isdigit() and int(frame_value) > 0:
+                    return {"frames": int(frame_value), "stream": stream}
+
+                fps_raw = (
+                    stream.get("avg_frame_rate")
+                    or stream.get("r_frame_rate")
+                    or "30/1"
+                )
+                if "/" in fps_raw:
+                    num, den = fps_raw.split("/")
+                    fps = float(num) / max(float(den), 1.0)
+                else:
+                    fps = float(fps_raw)
+                duration = float(stream.get("duration") or 0)
+                if duration > 0:
+                    return {"frames": int(round(fps * duration)), "stream": stream}
+        except Exception:
+            pass
+
+    # fallback (필요 시 전수 카운팅)
     command = [
         "ffprobe",
         "-v",
@@ -218,7 +269,7 @@ def verify_input_files(input_dir, sections):
         expected_frames = section["frames"]
 
         actual_size = target.stat().st_size
-        actual_frames = get_video_info(target)["frames"]
+        actual_frames = get_video_info(target, fast=True)["frames"]
 
         size_ok = actual_size == expected_size
         frames_ok = actual_frames == expected_frames
@@ -492,7 +543,7 @@ def restore_sections(
         )
 
         if final_result.is_file() and final_result.stat().st_size > 0:
-            final_frames = get_video_info(final_result)["frames"]
+            final_frames = get_video_info(final_result, fast=True)["frames"]
 
             if final_frames == section["frames"]:
                 print(f"이미 완료됨: {final_result.name}")
@@ -513,7 +564,7 @@ def restore_sections(
         print("입력 파일 작업 디스크로 복사")
         shutil.copy2(source_file, local_source)
 
-        total_frames = get_video_info(local_source)["frames"]
+        total_frames = get_video_info(local_source, fast=True)["frames"]
         print(f"총 프레임: {total_frames}")
 
         command = [
@@ -563,7 +614,7 @@ def restore_sections(
             ]
         )
 
-        restored_frames = get_video_info(merged_result)["frames"]
+        restored_frames = get_video_info(merged_result, fast=True)["frames"]
 
         if restored_frames != total_frames:
             raise RuntimeError(
@@ -601,8 +652,7 @@ def create_result_zip(references_file):
     with zipfile.ZipFile(
         temporary_zip,
         mode="w",
-        compression=zipfile.ZIP_DEFLATED,
-        compresslevel=1,
+        compression=zipfile.ZIP_STORED,
         allowZip64=True,
     ) as archive:
         for file in sorted(OUTPUT_DIR.iterdir()):
@@ -645,7 +695,7 @@ def main():
     prepare_directories(clean=args.clean)
 
     print_stage(2, "Google Drive 공개 폴더 다운로드")
-    input_dir, references_file = download_drive_folder(args.drive_url)
+    input_dir, references_file = download_drive_folder(args.drive_url, clean=args.clean)
 
     print_stage(3, "References.txt 분석")
     meta, sections, _, _ = parse_references(references_file)
